@@ -1,0 +1,359 @@
+name: Build GitHub Viewer APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: "Nama file ZIP proyek di root repo (kosongkan untuk otomatis pilih ZIP terbaru)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init -q "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -C "$GITHUB_WORKSPACE" \
+            -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            fetch --no-tags --prune --no-recurse-submodules origin "+${GITHUB_REF}:refs/remotes/origin/target"
+          git -C "$GITHUB_WORKSPACE" checkout --force --detach "$GITHUB_SHA"
+          echo "Checked out ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}"
+
+      - name: Setup JDK 17
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAVA17="${JAVA_HOME_17_X64:-}"
+          if [ -z "$JAVA17" ] || [ ! -x "${JAVA17}/bin/java" ]; then
+            JAVA17="$(find /usr/lib/jvm -maxdepth 1 -type d \( -name '*temurin-17*' -o -name 'java-17-*' -o -name '*-17' \) 2>/dev/null | sort | head -n1 || true)"
+          fi
+          if [ -z "$JAVA17" ] || [ ! -x "${JAVA17}/bin/java" ]; then
+            echo "JDK 17 belum tersedia di runner, mengunduh Eclipse Temurin 17..."
+            JDK_DIR="${RUNNER_TEMP}/jdk-17"
+            rm -rf "$JDK_DIR"
+            mkdir -p "$JDK_DIR"
+            curl --retry 3 --retry-delay 2 -fsSL \
+              "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+              -o "${RUNNER_TEMP}/jdk17.tar.gz"
+            tar -xzf "${RUNNER_TEMP}/jdk17.tar.gz" -C "$JDK_DIR" --strip-components=1
+            rm -f "${RUNNER_TEMP}/jdk17.tar.gz"
+            JAVA17="$JDK_DIR"
+          fi
+          echo "JAVA_HOME=${JAVA17}" >> "$GITHUB_ENV"
+          echo "${JAVA17}/bin" >> "$GITHUB_PATH"
+          "${JAVA17}/bin/java" -version
+
+      - name: Setup Gradle 8.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_VER="8.4"
+          if command -v gradle >/dev/null 2>&1 && gradle --version 2>/dev/null | grep -q "^Gradle ${GRADLE_VER}$"; then
+            echo "Gradle ${GRADLE_VER} sudah tersedia di runner."
+            exit 0
+          fi
+
+          GRADLE_DIR="${RUNNER_TEMP}/gradle-${GRADLE_VER}"
+          if [ ! -x "${GRADLE_DIR}/bin/gradle" ]; then
+            curl --retry 3 --retry-delay 2 -fsSL \
+              "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" \
+              -o "${RUNNER_TEMP}/gradle-${GRADLE_VER}.zip"
+            unzip -oq "${RUNNER_TEMP}/gradle-${GRADLE_VER}.zip" -d "${RUNNER_TEMP}"
+            rm -f "${RUNNER_TEMP}/gradle-${GRADLE_VER}.zip"
+          fi
+          echo "${GRADLE_DIR}/bin" >> "$GITHUB_PATH"
+          "${GRADLE_DIR}/bin/gradle" --version
+
+      - name: Ensure Android SDK 34 & Build-Tools 34.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+
+          if [ -d "${SDK_ROOT}/platforms/android-34" ] && [ -d "${SDK_ROOT}/build-tools/34.0.0" ]; then
+            echo "Android SDK 34 dan Build-Tools 34.0.0 sudah tersedia."
+            exit 0
+          fi
+
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n1 || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            set -o pipefail
+            if [ ! -d "${SDK_ROOT}/platforms/android-34" ]; then
+              "$SDKMANAGER" "platforms;android-34"
+            fi
+            if [ ! -d "${SDK_ROOT}/build-tools/34.0.0" ]; then
+              "$SDKMANAGER" "build-tools;34.0.0"
+            fi
+          else
+            echo "::error::Android SDK 34/Build-Tools 34.0.0 belum tersedia dan sdkmanager tidak ditemukan di ${SDK_ROOT}."
+            exit 1
+          fi
+
+      - name: Prepare project source & persistent keystore
+        id: prepare
+        shell: bash
+        env:
+          INPUT_ZIP: ${{ inputs.zip_file }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${GITHUB_WORKSPACE}/_build_src"
+          rm -rf "$BUILD_DIR"
+
+          if [ -f "app/build.gradle" ] && [ -z "${INPUT_ZIP:-}" ] && ! ls *.zip >/dev/null 2>&1; then
+            echo "Sumber proyek ditemukan langsung di root repo."
+            BUILD_DIR="$GITHUB_WORKSPACE"
+            APK_LABEL="GitHubViewer-debug"
+          else
+            SELECTED_ZIP=""
+            if [ -n "${INPUT_ZIP:-}" ]; then
+              if [ ! -f "$INPUT_ZIP" ]; then
+                echo "::error::File ZIP yang diminta tidak ditemukan: $INPUT_ZIP"
+                exit 1
+              fi
+              SELECTED_ZIP="$INPUT_ZIP"
+            else
+              SELECTED_ZIP="$(
+                for f in *.zip; do
+                  [ -f "$f" ] || continue
+                  ts="$(git log -1 --format='%ct' -- "$f" 2>/dev/null || echo 0)"
+                  printf '%s\t%s\n' "${ts:-0}" "$f"
+                done | sort -t$'\t' -k1,1n -k2,2V | tail -n1 | cut -f2-
+              )"
+            fi
+
+            if [ -z "$SELECTED_ZIP" ]; then
+              if [ -f "app/build.gradle" ]; then
+                echo "Tidak ada ZIP, memakai app/build.gradle di root repo."
+                BUILD_DIR="$GITHUB_WORKSPACE"
+                APK_LABEL="GitHubViewer-debug"
+              else
+                echo "::error::Tidak ditemukan file ZIP maupun app/build.gradle di root repo."
+                exit 1
+              fi
+            else
+              echo "Memakai ZIP: $SELECTED_ZIP"
+              mkdir -p "$BUILD_DIR"
+              unzip -oq "$SELECTED_ZIP" -d "$BUILD_DIR"
+
+              GRADLE_FILE="$(find "$BUILD_DIR" -maxdepth 3 -path '*/app/build.gradle' | head -n1 || true)"
+              if [ -z "$GRADLE_FILE" ]; then
+                echo "::error::app/build.gradle tidak ditemukan di dalam $SELECTED_ZIP"
+                exit 1
+              fi
+              BUILD_DIR="$(dirname "$(dirname "$GRADLE_FILE")")"
+              BASE_NAME="${SELECTED_ZIP%.zip}"
+              APK_LABEL="${BASE_NAME}-debug"
+            fi
+          fi
+
+          # Prioritas keystore konsisten (tidak pernah memakai keystore acak runner):
+          # 1) GitHub Secret KEYSTORE_BASE64
+          # 2) debug.keystore di root repo
+          # 3) debug.keystore di subfolder repo
+          # 4) debug.keystore di dalam ZIP
+          # 5) Fallback permanen identik dengan debug.keystore v2.3 (SHA-256: 5A:7F:E7:54:...)
+          KEYSTORE_DST="${BUILD_DIR}/debug.keystore"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > "$KEYSTORE_DST"
+            echo "Menggunakan keystore dari GitHub Secret KEYSTORE_BASE64."
+          else
+            KEYSTORE_SRC=""
+            if [ -f "${GITHUB_WORKSPACE}/debug.keystore" ]; then
+              KEYSTORE_SRC="${GITHUB_WORKSPACE}/debug.keystore"
+              echo "Menggunakan debug.keystore dari root repo."
+            else
+              FOUND_REPO_KS="$(find "${GITHUB_WORKSPACE}" -maxdepth 4 -name "debug.keystore" \
+                -not -path "${GITHUB_WORKSPACE}/.git/*" \
+                -not -path "${GITHUB_WORKSPACE}/_build_src/*" \
+                -not -path "${GITHUB_WORKSPACE}/_artifact/*" | head -n1 || true)"
+              if [ -n "$FOUND_REPO_KS" ] && [ -f "$FOUND_REPO_KS" ]; then
+                KEYSTORE_SRC="$FOUND_REPO_KS"
+                echo "Menggunakan debug.keystore dari repo: ${FOUND_REPO_KS#${GITHUB_WORKSPACE}/}"
+              elif [ -f "$KEYSTORE_DST" ]; then
+                KEYSTORE_SRC="$KEYSTORE_DST"
+                echo "Menggunakan debug.keystore bawaan paket ZIP."
+              fi
+            fi
+
+            if [ -n "$KEYSTORE_SRC" ]; then
+              SRC_REAL="$(readlink -f "$KEYSTORE_SRC")"
+              DST_REAL="$(readlink -f "$KEYSTORE_DST" 2>/dev/null || echo "$KEYSTORE_DST")"
+              if [ "$SRC_REAL" != "$DST_REAL" ]; then
+                cp -f "$KEYSTORE_SRC" "$KEYSTORE_DST"
+              fi
+            else
+              base64 -d <<'EOF_KS' > "$KEYSTORE_DST"
+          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
+          EOF_KS
+              echo "Menggunakan debug.keystore permanen bawaan workflow (identik dengan v2.3)."
+            fi
+          fi
+
+          echo "build_dir=${BUILD_DIR}" >> "$GITHUB_OUTPUT"
+          echo "apk_label=${APK_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "Build dir: ${BUILD_DIR}"
+          echo "APK label: ${APK_LABEL}"
+
+      - name: Compile Debug APK
+        shell: bash
+        working-directory: ${{ steps.prepare.outputs.build_dir }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK signature & stage APK
+        id: verify
+        shell: bash
+        env:
+          BUILD_DIR: ${{ steps.prepare.outputs.build_dir }}
+          APK_LABEL: ${{ steps.prepare.outputs.apk_label }}
+        run: |
+          set -euo pipefail
+          SRC_APK="${BUILD_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::APK hasil build tidak ditemukan di $SRC_APK"
+            exit 1
+          fi
+
+          mkdir -p "${GITHUB_WORKSPACE}/_artifact"
+          OUT_APK="${GITHUB_WORKSPACE}/_artifact/${APK_LABEL}.apk"
+          cp -f "$SRC_APK" "$OUT_APK"
+          APK_SIZE="$(ls -lh "$OUT_APK" | awk '{print $5}')"
+          echo "APK staged: $OUT_APK ($APK_SIZE)"
+
+          CERT_SHA256="unknown"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            CERT_OUT="$("$APKSIGNER" verify --print-certs "$OUT_APK")"
+            echo "$CERT_OUT"
+            CERT_SHA256="$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n1 | sed -E 's/.*SHA-256 digest:[[:space:]]*//i' || echo "unknown")"
+          fi
+
+          echo "out_apk=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$(basename "$OUT_APK")" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_APK: ${{ steps.verify.outputs.out_apk }}
+          APK_NAME: ${{ steps.verify.outputs.apk_name }}
+          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="latest-debug"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          printf 'Build otomatis dari commit `%s` (run #%s).\n\n- File: `%s` (%s)\n- Signature SHA-256: `%s`\n' \
+            "${GITHUB_SHA::7}" "$GITHUB_RUN_NUMBER" "$APK_NAME" "$APK_SIZE" "$CERT_SHA256" > "$NOTES_FILE"
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if ! gh release create "$RELEASE_TAG" "$OUT_APK" \
+              --title "GitHub Viewer Debug APK" \
+              --notes-file "$NOTES_FILE" \
+              --target "$GITHUB_SHA"; then
+              echo "::error::Gagal membuat release. Pastikan Settings -> Actions -> General -> Workflow permissions mengizinkan 'Read and write permissions'."
+              exit 1
+            fi
+          else
+            if ! gh release upload "$RELEASE_TAG" "$OUT_APK" --clobber; then
+              echo "::error::Gagal mengunggah APK ke release '$RELEASE_TAG'. Periksa izin workflow (Read and write permissions)."
+              exit 1
+            fi
+            gh release edit "$RELEASE_TAG" --notes-file "$NOTES_FILE" >/dev/null 2>&1 || true
+          fi
+
+          DOWNLOAD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_NAME}"
+          {
+            echo "### Build Debug APK Berhasil (0 Node.js Actions)"
+            echo ""
+            echo "| Item | Nilai |"
+            echo "|------|-------|"
+            printf '| File APK | [`%s`](%s) |\n' "$APK_NAME" "$DOWNLOAD_URL"
+            printf '| Ukuran | `%s` |\n' "$APK_SIZE"
+            printf '| Signature SHA-256 | `%s` |\n' "$CERT_SHA256"
+            printf '| Release Tag | `%s` |\n' "$RELEASE_TAG"
+            echo ""
+            echo "Klik tautan **File APK** di atas atau buka tab **Releases** di repo untuk download file .apk langsung tanpa ekstrak ZIP."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Download URL: $DOWNLOAD_URL"
